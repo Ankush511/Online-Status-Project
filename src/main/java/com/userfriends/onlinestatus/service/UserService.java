@@ -112,4 +112,24 @@ public class UserService {
 
     }
 
+    @Transactional(readOnly = true)
+    public UserStateResponse getUserState(Long userId) {
+
+        // 1. Find the requested user
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found with Id: " + userId));
+
+        // 2. Fetch the user's friends
+        List<FriendResponse> friends = getFriends(userId);
+
+        // 3. Build the complete user state
+        return new UserStateResponse(
+                user.getId(),
+                user.getName(),
+                PresenceStatus.OFFLINE,
+                user.getLastSeen(),
+                friends
+        );
+    }
+
 }

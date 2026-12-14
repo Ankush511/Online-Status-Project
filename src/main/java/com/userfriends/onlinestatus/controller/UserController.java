@@ -3,6 +3,7 @@ package com.userfriends.onlinestatus.controller;
 import com.userfriends.onlinestatus.dto.CreateUserRequest;
 import com.userfriends.onlinestatus.dto.FriendResponse;
 import com.userfriends.onlinestatus.dto.UserResponse;
+import com.userfriends.onlinestatus.dto.UserStateResponse;
 import com.userfriends.onlinestatus.service.UserService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -47,4 +48,13 @@ public class UserController {
 
         return ResponseEntity.ok(friends);
     }
+
+    @GetMapping(path = "/{userId}/state")
+    public ResponseEntity<UserStateResponse> getUserState(@PathVariable Long userId) {
+
+        UserStateResponse response = userService.getUserState(userId);
+
+        return ResponseEntity.ok(response);
+    }
+
 }
