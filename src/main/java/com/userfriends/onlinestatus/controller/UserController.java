@@ -1,9 +1,8 @@
 package com.userfriends.onlinestatus.controller;
 
-import com.userfriends.onlinestatus.dto.CreateUserRequest;
-import com.userfriends.onlinestatus.dto.FriendResponse;
-import com.userfriends.onlinestatus.dto.UserResponse;
-import com.userfriends.onlinestatus.dto.UserStateResponse;
+import com.userfriends.onlinestatus.dto.*;
+import com.userfriends.onlinestatus.enums.PresenceStatus;
+import com.userfriends.onlinestatus.service.PresenceService;
 import com.userfriends.onlinestatus.service.UserService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -17,9 +16,11 @@ import java.util.List;
 public class UserController {
 
     private final UserService userService;
+    private final PresenceService presenceService;
 
-    public UserController(UserService userService) {
+    public UserController(UserService userService, PresenceService presenceService) {
         this.userService = userService;
+        this.presenceService = presenceService;
     }
 
     // Create a new User
@@ -55,6 +56,36 @@ public class UserController {
         UserStateResponse response = userService.getUserState(userId);
 
         return ResponseEntity.ok(response);
+    }
+
+    @PostMapping(path = "/{userId}/presence/heartbeat")
+    public ResponseEntity<Void> heartbeat(@PathVariable Long userId,
+                                          @Valid @RequestBody HeartbeatRequest request) {
+
+        presenceService.heartbeat(userId, request.sessionId());
+        return ResponseEntity.noContent().build();
+    }
+
+    @GetMapping(path = "/{userId}/presence")
+    public ResponseEntity<PresenceResponse> getPresence(@PathVariable Long userId) {
+
+        boolean online = presenceService.isOnline(userId);
+
+        PresenceResponse response = new PresenceResponse(
+                userId,
+                online ? PresenceStatus.ONLINE : PresenceStatus.OFFLINE
+        );
+
+        return ResponseEntity.ok(response);
+    }
+
+    @PostMapping(path = "/{userId}/presence/disconnect")
+    public ResponseEntity<Void> disconnect(@PathVariable Long userId,
+                                           @Valid @RequestBody HeartbeatRequest request) {
+
+        presenceService.disconnect(userId, request.sessionId());
+
+        return ResponseEntity.noContent().build();
     }
 
 }
