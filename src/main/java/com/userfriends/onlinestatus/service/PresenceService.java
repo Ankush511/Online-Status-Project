@@ -25,30 +25,38 @@ public class PresenceService {
     private static final Duration KEY_TTL = Duration.ofMinutes(3);
 
     // Atomically remove the expired sessions and add the current session and refresh the redis key expiration
-    public static final RedisScript<Long> HEARTBEAT_SCRIPT =
+    private static final RedisScript<Long> HEARTBEAT_SCRIPT =
             RedisScript.of("""
-                redis.call(
-                    'ZREMRANGEBYSCORE',
-                    KEYS[1],
-                    '-inf',
-                    ARGV[1]
-                )
+            redis.call(
+                'ZREMRANGEBYSCORE',
+                KEYS[1],
+                '-inf',
+                ARGV[1]
+            )
 
-                redis.call(
-                    'ZADD',
-                    KEYS[1],
-                    ARGV[2],
-                    ARGV[3]
-                )
+            redis.call(
+                'ZADD',
+                KEYS[1],
+                ARGV[2],
+                ARGV[3]
+            )
 
-                redis.call(
-                    'EXPIRE',
-                    KEYS[1],
-                    ARGV[4]
-                )
+            redis.call(
+                'EXPIRE',
+                KEYS[1],
+                ARGV[4]
+            )
 
-                return redis.call('ZCARD', KEYS[1])
-                """, Long.class);
+            redis.call(
+                'SET',
+                KEYS[2],
+                ARGV[5],
+                'EX',
+                ARGV[4]
+            )
+
+            return redis.call('ZCARD', KEYS[1])
+            """, Long.class);
 
     // Atomically remove expired sessions and count the sessions that are still active.
     private static final RedisScript<Long> PRESENCE_SCRIPT =
@@ -108,6 +116,10 @@ public class PresenceService {
         this.userRepository = userRepository;
     }
 
+    private String getSessionUserKey(String sessionId) {
+        return "presence:session:" + sessionId + ":user";
+    }
+
     private String getSessionKey(Long userId) {
         return "presence:user:" + userId + ":sessions";
     }
@@ -115,6 +127,8 @@ public class PresenceService {
     public void heartbeat(Long userId, String sessionId) {
 
         String key = getSessionKey(userId);
+        String sessionUserKey = getSessionUserKey(sessionId);
+
         long now = Instant.now().toEpochMilli();
 
         // Calculate when this session should expire
@@ -122,11 +136,12 @@ public class PresenceService {
 
         redisTemplate.execute(
                 HEARTBEAT_SCRIPT,
-                List.of(key),
+                List.of(key, sessionUserKey),
                 String.valueOf(now),
                 String.valueOf(expiresAt),
                 sessionId,
-                String.valueOf(KEY_TTL.toSeconds())
+                String.valueOf(KEY_TTL.toSeconds()),
+                String.valueOf(userId)
         );
 
     }
@@ -214,6 +229,5 @@ public class PresenceService {
                 updateLastSeen(userId);
             }
         }
-
     }
 }
