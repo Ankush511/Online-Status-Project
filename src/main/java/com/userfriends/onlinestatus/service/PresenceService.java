@@ -24,29 +24,43 @@ public class PresenceService {
     // Keep the redis key alive slightly longer than the session window
     private static final Duration KEY_TTL = Duration.ofMinutes(3);
 
-    // Atomically remove the expired sessions and add the current session and refresh the redis key expiration
-    private static final RedisScript<Long> HEARTBEAT_SCRIPT =
+    // Atomically remove the expired sessions and refresh the current session and refresh the redis key expiration
+    private static final RedisScript<String> HEARTBEAT_SCRIPT =
             RedisScript.of("""
+            -- Remove sessions whose heartbeat TTL has expired
             redis.call(
                 'ZREMRANGEBYSCORE',
                 KEYS[1],
                 '-inf',
                 ARGV[1]
             )
-
+    
+            -- Count sessions that are still active BEFORE adding this session
+            local activeBefore = redis.call('ZCARD', KEYS[1])
+    
+            -- If there were no active sessions, the user was offline
+            local becameOnline = 0
+    
+            if activeBefore == 0 then
+                becameOnline = 1
+            end
+    
+            -- Add or refresh the current session
             redis.call(
                 'ZADD',
                 KEYS[1],
                 ARGV[2],
                 ARGV[3]
             )
-
+    
+            -- Refresh the Redis session key expiration
             redis.call(
                 'EXPIRE',
                 KEYS[1],
                 ARGV[4]
             )
-
+    
+            -- Store the reverse mapping: session ID -> user ID
             redis.call(
                 'SET',
                 KEYS[2],
@@ -54,9 +68,12 @@ public class PresenceService {
                 'EX',
                 ARGV[4]
             )
-
-            return redis.call('ZCARD', KEYS[1])
-            """, Long.class);
+    
+            -- Return active session count and whether user became online
+            local activeAfter = redis.call('ZCARD', KEYS[1])
+    
+            return tostring(activeAfter) .. ':' .. tostring(becameOnline)
+            """, String.class);
 
     // Atomically remove expired sessions and count the sessions that are still active.
     private static final RedisScript<Long> PRESENCE_SCRIPT =
@@ -87,23 +104,37 @@ public class PresenceService {
     // Atomically remove a session and check whether any active session remains
     private static final RedisScript<Long> DISCONNECT_SCRIPT =
             RedisScript.of("""
+            -- Count sessions that have expired
+            local expired = redis.call(
+                'ZCOUNT',
+                KEYS[1],
+                '-inf',
+                ARGV[1]
+            )
+    
+            -- Remove expired sessions
             redis.call(
                 'ZREMRANGEBYSCORE',
                 KEYS[1],
                 '-inf',
                 ARGV[1]
             )
-
-            local before = redis.call('ZCARD', KEYS[1])
-
+    
+            -- Count currently active sessions
+            local activeBefore = redis.call('ZCARD', KEYS[1])
+    
+            -- Remove the disconnecting session
             redis.call('ZREM', KEYS[1], ARGV[2])
-
-            local after = redis.call('ZCARD', KEYS[1])
-
-            if before > 0 and after == 0 then
+    
+            -- Count remaining active sessions
+            local activeAfter = redis.call('ZCARD', KEYS[1])
+    
+            -- User became offline if no sessions remain
+            -- and there were active or expired sessions before cleanup
+            if activeAfter == 0 and (activeBefore > 0 or expired > 0) then
                 return 1
             end
-
+    
             return 0
             """, Long.class);
 
@@ -124,7 +155,7 @@ public class PresenceService {
         return "presence:user:" + userId + ":sessions";
     }
 
-    public void heartbeat(Long userId, String sessionId) {
+    public boolean heartbeat(Long userId, String sessionId) {
 
         String key = getSessionKey(userId);
         String sessionUserKey = getSessionUserKey(sessionId);
@@ -134,15 +165,31 @@ public class PresenceService {
         // Calculate when this session should expire
         long expiresAt = now + (SESSION_TTL_SECONDS * 1000);
 
-        redisTemplate.execute(
-                HEARTBEAT_SCRIPT,
-                List.of(key, sessionUserKey),
-                String.valueOf(now),
-                String.valueOf(expiresAt),
-                sessionId,
-                String.valueOf(KEY_TTL.toSeconds()),
-                String.valueOf(userId)
-        );
+        String result = redisTemplate.execute(
+                    HEARTBEAT_SCRIPT,
+                    List.of(key, sessionUserKey),
+                    String.valueOf(now),
+                    String.valueOf(expiresAt),
+                    sessionId,
+                    String.valueOf(KEY_TTL.toSeconds()),
+                    String.valueOf(userId)
+                );
+
+        if (result == null) {
+            return false;
+        }
+
+        // Result format: activeSessionCount:becameOnline
+        String[] parts = result.split(":");
+
+        long activeSessions = Long.parseLong(parts[0]);
+        boolean becameOnline = "1".equals(parts[1]);
+
+        System.out.println("User: " + userId);
+        System.out.println("Active sessions: " + activeSessions);
+        System.out.println("Became Online: " + becameOnline);
+
+        return becameOnline;
 
     }
 
@@ -171,7 +218,7 @@ public class PresenceService {
     }
 
     @Transactional
-    public void disconnect(Long userId, String sessionId) {
+    public boolean disconnect(Long userId, String sessionId) {
 
         String key = getSessionKey(userId);
         long now = Instant.now().toEpochMilli();
@@ -183,15 +230,14 @@ public class PresenceService {
                 sessionId
         );
 
-        // Only update the PostgreSQL when the last active session has been removed
-        if (becameOffline != null && becameOffline == 1L) {
-            User user = userRepository.findById(userId)
-                    .orElseThrow(() -> new ResourceNotFoundException("User not found with Id: " + userId));
+        boolean isOfflineTransition = becameOffline != null && becameOffline == 1L;
 
 
-            user.setLastSeen(LocalDateTime.now());
-            userRepository.save(user);
+        if (isOfflineTransition) {
+            updateLastSeen(userId);
         }
+
+        return isOfflineTransition;
     }
 
     private void updateLastSeen(Long userId) {
