@@ -4,6 +4,7 @@ import com.userfriends.onlinestatus.entity.User;
 import com.userfriends.onlinestatus.exception.ResourceNotFoundException;
 import com.userfriends.onlinestatus.repository.UserRepository;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -26,54 +27,43 @@ public class PresenceService {
 
     // Atomically remove the expired sessions and refresh the current session and refresh the redis key expiration
     private static final RedisScript<String> HEARTBEAT_SCRIPT =
-            RedisScript.of("""
-            -- Remove sessions whose heartbeat TTL has expired
-            redis.call(
-                'ZREMRANGEBYSCORE',
-                KEYS[1],
-                '-inf',
-                ARGV[1]
-            )
+            new DefaultRedisScript<>("""
+                -- Count sessions that have expired before this heartbeat.
+                local expired = redis.call('ZCOUNT', KEYS[1], '-inf', ARGV[1])
     
-            -- Count sessions that are still active BEFORE adding this session
-            local activeBefore = redis.call('ZCARD', KEYS[1])
+                -- Remove all expired sessions.
+                redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
     
-            -- If there were no active sessions, the user was offline
-            local becameOnline = 0
+                -- Count sessions that are still active after cleanup.
+                local activeBefore = redis.call('ZCARD', KEYS[1])
     
-            if activeBefore == 0 then
-                becameOnline = 1
-            end
+                -- Detect whether expired sessions caused the user to go offline.
+                local expiredOffline = 0
+                if activeBefore == 0 and expired > 0 then
+                    expiredOffline = 1
+                end
     
-            -- Add or refresh the current session
-            redis.call(
-                'ZADD',
-                KEYS[1],
-                ARGV[2],
-                ARGV[3]
-            )
+                -- Detect whether this heartbeat makes the user online.
+                local becameOnline = 0
+                if activeBefore == 0 then
+                    becameOnline = 1
+                end
     
-            -- Refresh the Redis session key expiration
-            redis.call(
-                'EXPIRE',
-                KEYS[1],
-                ARGV[4]
-            )
+                -- Register or refresh the current session.
+                redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
     
-            -- Store the reverse mapping: session ID -> user ID
-            redis.call(
-                'SET',
-                KEYS[2],
-                ARGV[5],
-                'EX',
-                ARGV[4]
-            )
+                -- Refresh the user's session-set TTL.
+                redis.call('EXPIRE', KEYS[1], ARGV[4])
     
-            -- Return active session count and whether user became online
-            local activeAfter = redis.call('ZCARD', KEYS[1])
+                -- Store the reverse mapping from WebSocket session to user.
+                redis.call('SET', KEYS[2], ARGV[5], 'EX', ARGV[4])
     
-            return tostring(activeAfter) .. ':' .. tostring(becameOnline)
-            """, String.class);
+                -- Return: active sessions, expired offline transition, online transition.
+                local activeAfter = redis.call('ZCARD', KEYS[1])
+                return tostring(activeAfter) .. ':' ..
+                       tostring(expiredOffline) .. ':' ..
+                       tostring(becameOnline)
+                """, String.class);
 
     // Atomically remove expired sessions and count the sessions that are still active.
     private static final RedisScript<Long> PRESENCE_SCRIPT =
@@ -156,41 +146,44 @@ public class PresenceService {
     }
 
     public boolean heartbeat(Long userId, String sessionId) {
+        long now = System.currentTimeMillis();
+        long expiresAt = now + (SESSION_TTL_SECONDS * 1000L);
 
         String key = getSessionKey(userId);
         String sessionUserKey = getSessionUserKey(sessionId);
 
-        long now = Instant.now().toEpochMilli();
-
-        // Calculate when this session should expire
-        long expiresAt = now + (SESSION_TTL_SECONDS * 1000);
-
         String result = redisTemplate.execute(
-                    HEARTBEAT_SCRIPT,
-                    List.of(key, sessionUserKey),
-                    String.valueOf(now),
-                    String.valueOf(expiresAt),
-                    sessionId,
-                    String.valueOf(KEY_TTL.toSeconds()),
-                    String.valueOf(userId)
-                );
+                HEARTBEAT_SCRIPT,
+                List.of(key, sessionUserKey),
+                String.valueOf(now),
+                String.valueOf(expiresAt),
+                sessionId,
+                String.valueOf(KEY_TTL.toSeconds()),
+                String.valueOf(userId)
+        );
 
         if (result == null) {
             return false;
         }
 
-        // Result format: activeSessionCount:becameOnline
+        // Lua returns: activeSessions:expiredOffline:becameOnline
         String[] parts = result.split(":");
 
-        long activeSessions = Long.parseLong(parts[0]);
-        boolean becameOnline = "1".equals(parts[1]);
+        if (parts.length != 3) {
+            throw new IllegalStateException(
+                    "Unexpected heartbeat script response: " + result
+            );
+        }
 
-        System.out.println("User: " + userId);
-        System.out.println("Active sessions: " + activeSessions);
-        System.out.println("Became Online: " + becameOnline);
+        boolean expiredOffline = "1".equals(parts[1]);
+        boolean becameOnline = "1".equals(parts[2]);
+
+        // Record last_seen if expired sessions caused an offline transition.
+        if (expiredOffline) {
+            updateLastSeen(userId);
+        }
 
         return becameOnline;
-
     }
 
     public boolean isOnline(Long userId) {
